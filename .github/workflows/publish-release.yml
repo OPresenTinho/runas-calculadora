@@ -1,0 +1,79 @@
+name: Build and publish calculator update
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: calculator-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - name: Check out calculator source
+        uses: actions/checkout@v4
+
+      - name: Build installer and update manifest
+        id: build
+        shell: pwsh
+        run: |
+          $baseVersion = [Version]::Parse((Get-Content -LiteralPath '.\Version.txt' -Raw).Trim())
+          $patch = $baseVersion.Build + [int]$env:GITHUB_RUN_NUMBER - 1
+          $version = "$($baseVersion.Major).$($baseVersion.Minor).$patch"
+          $env:RUNAS_APP_VERSION = $version
+          $env:RUNAS_GITHUB_REPOSITORY = $env:GITHUB_REPOSITORY
+          $output = Join-Path $env:GITHUB_WORKSPACE 'release'
+          $env:RUNAS_BUILD_OUTPUT_DIR = $output
+          & .\build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'A compilação da calculadora falhou.' }
+
+          $installer = Join-Path $output 'Instalador_Runas.exe'
+          $portable = Join-Path $output 'Calculadora.exe'
+          if (-not (Test-Path $installer) -or -not (Test-Path $portable)) { throw 'A compilação não gerou os arquivos esperados.' }
+
+          $tag = "v$version"
+          $downloadUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/Instalador_Runas.exe"
+          $sha256 = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            version = $version
+            installer_url = $downloadUrl
+            installer_sha256 = $sha256
+          } | ConvertTo-Json -Compress
+          [System.IO.File]::WriteAllText((Join-Path $output 'latest.json'), $manifest, [System.Text.UTF8Encoding]::new($false))
+
+          $checksums = @(
+            "$sha256  Instalador_Runas.exe",
+            "$( (Get-FileHash -LiteralPath $portable -Algorithm SHA256).Hash.ToLowerInvariant() )  Calculadora.exe",
+            "$( (Get-FileHash -LiteralPath (Join-Path $output 'latest.json') -Algorithm SHA256).Hash.ToLowerInvariant() )  latest.json"
+          )
+          $checksumPath = Join-Path $output 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($checksumPath, ($checksums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          $bundle = Join-Path $output "Runas_Calculadora_$version.zip"
+          Compress-Archive -Force -Path $installer,$portable,(Join-Path $output 'latest.json'),$checksumPath -DestinationPath $bundle
+          $bundleHash = (Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::AppendAllText($checksumPath, "$bundleHash  $(Split-Path -Leaf $bundle)`n", [System.Text.UTF8Encoding]::new($false))
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Publish release for the in-app updater
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $tag = "v$env:VERSION"
+          gh release create $tag `
+            (Join-Path $env:GITHUB_WORKSPACE 'release\Instalador_Runas.exe') `
+            (Join-Path $env:GITHUB_WORKSPACE 'release\Calculadora.exe') `
+            (Join-Path $env:GITHUB_WORKSPACE 'release\latest.json') `
+            (Join-Path $env:GITHUB_WORKSPACE 'release\SHA256SUMS.txt') `
+            (Join-Path $env:GITHUB_WORKSPACE "release\Runas_Calculadora_$env:VERSION.zip") `
+            --target $env:GITHUB_SHA `
+            --title "Rún v$env:VERSION" `
+            --notes 'Atualização automática da Calculadora Nórdica. Baixe o instalador para atualizar a versão instalada.'

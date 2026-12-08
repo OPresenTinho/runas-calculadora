@@ -1,0 +1,6 @@
+dist/
+Versao_*/
+*.exe
+AppBuildInfo.generated.cs
+*.pdb
+.vs/
